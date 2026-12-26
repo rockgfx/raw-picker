@@ -2697,7 +2697,7 @@ struct RAWPickerApp: App {
 
     private func showAboutPanel() {
         let credits = NSAttributedString(
-            string: "by Rock Studio",
+            string: "by Rock Studio\n© 2026 Rock Studio",
             attributes: [
                 .font: NSFont.systemFont(ofSize: 11),
                 .foregroundColor: NSColor.secondaryLabelColor
@@ -2706,8 +2706,7 @@ struct RAWPickerApp: App {
         NSApp.orderFrontStandardAboutPanel(options: [
             .applicationName: "Raw Picker - Rock Studio",
             .applicationVersion: "0.2.2",
-            .credits: credits,
-            .copyright: "© 2026 Rock Studio"
+            .credits: credits
         ])
     }
 }
