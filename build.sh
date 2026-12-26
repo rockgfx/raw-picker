@@ -9,7 +9,7 @@ rm -rf build
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 echo "Compiling…"
-swiftc -O -target arm64-apple-macos13.0 RAWPicker.swift -o "$APP/Contents/MacOS/RAWPicker"
+swiftc -O -parse-as-library -target arm64-apple-macos13.0 RAWPicker.swift -o "$APP/Contents/MacOS/RAWPicker"
 
 cp Info.plist "$APP/Contents/Info.plist"
 
