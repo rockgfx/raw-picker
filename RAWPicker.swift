@@ -325,7 +325,7 @@ final class AppState: ObservableObject {
         let indexBefore = visibleBefore.firstIndex { $0.id == photo.id } ?? 0
 
         if status(of: photo) == mark {
-            statuses[photo.id] = .none
+            statuses[photo.id] = PhotoStatus.none
         } else {
             statuses[photo.id] = mark
         }
