@@ -1,4 +1,4 @@
-// RAW Picker v0.2.0
+// RAW Picker v0.2.1
 // Lightweight RAW photo culling for macOS.
 // Browse fast with embedded previews, select with Space, rate with 1-5,
 // label with 6-9, then copy/move the picks or send them to Lightroom.
@@ -84,6 +84,23 @@ enum ExportSource: String, CaseIterable {
 enum ExportMode: String, CaseIterable {
     case copy = "Copy"
     case move = "Move"
+}
+
+/// What "Clear All Marks…" wipes, in one undoable step.
+enum ClearKind {
+    case marks
+    case ratings
+    case labels
+    case everything
+
+    var title: String {
+        switch self {
+        case .marks: return "Clear Selection Marks"
+        case .ratings: return "Clear Ratings"
+        case .labels: return "Clear Labels"
+        case .everything: return "Clear Everything"
+        }
+    }
 }
 
 struct Photo: Identifiable, Hashable {
@@ -173,6 +190,27 @@ final class ImageLoader {
         }
         guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
             return nil
+        }
+        // JPEGs (and some HEIC/TIF) carry a tiny EXIF thumbnail (~160px).
+        // If ImageIO handed us that instead of a real preview, decode the
+        // image itself. RAW embedded previews are large, so they keep the
+        // fast path and never reach this branch.
+        if !always {
+            let producedMax = max(cgImage.width, cgImage.height)
+            if producedMax * 2 < maxPixel,
+               let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? NSDictionary {
+                let originalMax = max((props["PixelWidth"] as? NSNumber)?.intValue ?? 0,
+                                      (props["PixelHeight"] as? NSNumber)?.intValue ?? 0)
+                if originalMax > producedMax {
+                    var decodeOptions = options
+                    decodeOptions[kCGImageSourceCreateThumbnailFromImageIfAbsent] = nil
+                    decodeOptions[kCGImageSourceCreateThumbnailFromImageAlways] = true
+                    if let decoded = CGImageSourceCreateThumbnailAtIndex(source, 0, decodeOptions as CFDictionary) {
+                        return NSImage(cgImage: decoded,
+                                       size: NSSize(width: decoded.width, height: decoded.height))
+                    }
+                }
+            }
         }
         return NSImage(cgImage: cgImage,
                        size: NSSize(width: cgImage.width, height: cgImage.height))
@@ -287,13 +325,21 @@ final class AppState: ObservableObject {
 
     /// 0 = Fit, otherwise fraction of original pixels (0.25 / 0.5 / 1.0 / pinch).
     @Published var zoomScale: Double = 0
+    /// Cmd/Shift-click group selection (photo ids), for right-click batch actions.
+    @Published var groupSelection: Set<String> = []
+    private var lastClickedID: String?
+    /// Photos waiting on the Move-to-Trash confirmation alert.
+    @Published var pendingTrashPhotos: [Photo] = []
+    @Published var pendingTrashIsRejected = false
+    @Published var showTrashConfirm = false
     @Published var compareMode = false
     @Published var gridMode = false
     @Published var showExportSheet = false
     @Published var showHelpSheet = false
 
-    @Published private(set) var undoStack: [MarkChange] = []
-    @Published private(set) var redoStack: [MarkChange] = []
+    /// Each entry is one undo step: a single photo, a group, or a clear-all.
+    @Published private(set) var undoStack: [[MarkChange]] = []
+    @Published private(set) var redoStack: [[MarkChange]] = []
     var canUndo: Bool { !undoStack.isEmpty }
     var canRedo: Bool { !redoStack.isEmpty }
 
@@ -411,6 +457,9 @@ final class AppState: ObservableObject {
 
     var selectedCount: Int { photos.filter { status(of: $0) == .selected }.count }
     var rejectedCount: Int { photos.filter { status(of: $0) == .rejected }.count }
+    var markedCount: Int { photos.filter { status(of: $0) != PhotoStatus.none }.count }
+    var ratedCount: Int { photos.filter { rating(of: $0) > 0 }.count }
+    var labelledCount: Int { photos.filter { label(of: $0) != ColourLabel.none }.count }
 
     func status(of photo: Photo) -> PhotoStatus {
         statuses[photo.id] ?? PhotoStatus.none
@@ -490,6 +539,8 @@ final class AppState: ObservableObject {
             currentID = nil
         }
         folderURL = folder
+        groupSelection = []
+        lastClickedID = nil
         isRestoring = false
         lastExportURL = nil
         zoomScale = 0
@@ -714,9 +765,122 @@ final class AppState: ObservableObject {
                                 oldLabel: oldLabel, newLabel: label(of: photo),
                                 previousCurrentID: previousCurrentID,
                                 newCurrentID: currentID)
-        undoStack.append(change)
+        recordChanges([change])
+    }
+
+    private func recordChanges(_ changes: [MarkChange]) {
+        guard !changes.isEmpty else { return }
+        undoStack.append(changes)
         if undoStack.count > 100 { undoStack.removeFirst(undoStack.count - 100) }
         redoStack = []
+    }
+
+    /// Apply one mark/rating/label change to many photos as a single undo step.
+    /// A nil argument leaves that aspect of each photo untouched.
+    func batchUpdate(_ targets: [Photo],
+                     mark: PhotoStatus? = nil,
+                     rating newRating: Int? = nil,
+                     label newLabel: ColourLabel? = nil) {
+        guard !targets.isEmpty else { return }
+        let previousCurrentID = currentID
+        var changes: [MarkChange] = []
+        for photo in targets {
+            let oldStatus = status(of: photo)
+            let oldRating = rating(of: photo)
+            let oldLabel = label(of: photo)
+            if let mark = mark {
+                statuses[photo.id] = mark
+            }
+            if let newRating = newRating {
+                ratings[photo.id] = newRating > 0 ? min(newRating, 5) : nil
+            }
+            if let newLabel = newLabel {
+                labels[photo.id] = newLabel == ColourLabel.none ? nil : newLabel
+            }
+            changes.append(MarkChange(photoID: photo.id,
+                                      oldStatus: oldStatus, newStatus: status(of: photo),
+                                      oldRating: oldRating, newRating: rating(of: photo),
+                                      oldLabel: oldLabel, newLabel: label(of: photo),
+                                      previousCurrentID: previousCurrentID,
+                                      newCurrentID: currentID))
+        }
+        recordChanges(changes)
+        ensureCurrentVisible()
+        updateMarkStatusMessage()
+        saveSession()
+    }
+
+    /// Clear marks / ratings / labels / everything on all photos, one undo step.
+    func clearAll(_ kind: ClearKind) {
+        switch kind {
+        case .marks:
+            batchUpdate(photos.filter { status(of: $0) != PhotoStatus.none },
+                        mark: PhotoStatus.none)
+        case .ratings:
+            batchUpdate(photos.filter { rating(of: $0) > 0 }, rating: 0)
+        case .labels:
+            batchUpdate(photos.filter { label(of: $0) != ColourLabel.none },
+                        label: ColourLabel.none)
+        case .everything:
+            batchUpdate(photos.filter {
+                status(of: $0) != PhotoStatus.none || rating(of: $0) > 0
+                    || label(of: $0) != ColourLabel.none
+            }, mark: PhotoStatus.none, rating: 0, label: ColourLabel.none)
+        }
+        statusMessage = "\(kind.title) done · ⌘Z to undo · \(selectedCount) selected · \(photos.count) total"
+    }
+
+    // MARK: Group selection (Cmd-click / Shift-click) and context-menu targets
+
+    /// Click in filmstrip/grid. SwiftUI tap gestures do not report modifier
+    /// keys, so read them from NSEvent at click time.
+    func handlePhotoClick(_ photo: Photo) {
+        let modifiers = NSEvent.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if modifiers.contains(.command) {
+            if groupSelection.contains(photo.id) {
+                groupSelection.remove(photo.id)
+            } else {
+                groupSelection.insert(photo.id)
+            }
+            lastClickedID = photo.id
+            setCurrent(photo)
+        } else if modifiers.contains(.shift),
+                  let anchorID = lastClickedID,
+                  let anchorIndex = visiblePhotos.firstIndex(where: { $0.id == anchorID }),
+                  let clickIndex = visiblePhotos.firstIndex(where: { $0.id == photo.id }) {
+            let range = min(anchorIndex, clickIndex)...max(anchorIndex, clickIndex)
+            groupSelection = Set(visiblePhotos[range].map { $0.id })
+            setCurrent(photo)
+        } else {
+            groupSelection = []
+            lastClickedID = photo.id
+            setCurrent(photo)
+        }
+    }
+
+    func clearGroup() {
+        groupSelection = []
+    }
+
+    /// Photos a right-click on `photo` acts on: the whole group when the
+    /// clicked photo is in it, otherwise just that photo.
+    func contextTargets(for photo: Photo) -> [Photo] {
+        if groupSelection.contains(photo.id), groupSelection.count > 1 {
+            return photos.filter { groupSelection.contains($0.id) }
+        }
+        return [photo]
+    }
+
+    /// Right-clicking outside the group makes that photo current and drops
+    /// the group, so the menu action matches what is on screen.
+    func prepareContextAction(for photo: Photo) -> [Photo] {
+        let targets = contextTargets(for: photo)
+        if targets.count == 1 {
+            groupSelection = []
+            lastClickedID = photo.id
+            setCurrent(photo)
+        }
+        return targets
     }
 
     private func updateMarkStatusMessage() {
@@ -790,20 +954,24 @@ final class AppState: ObservableObject {
     }
 
     func undo() {
-        guard let change = undoStack.popLast() else { return }
-        apply(change, useOldValues: true)
-        redoStack.append(change)
-        currentID = change.previousCurrentID
+        guard let changes = undoStack.popLast() else { return }
+        for change in changes {
+            apply(change, useOldValues: true)
+        }
+        redoStack.append(changes)
+        currentID = changes.first?.previousCurrentID
         ensureCurrentVisible()
         updateMarkStatusMessage()
         saveSession()
     }
 
     func redo() {
-        guard let change = redoStack.popLast() else { return }
-        apply(change, useOldValues: false)
-        undoStack.append(change)
-        currentID = change.newCurrentID
+        guard let changes = redoStack.popLast() else { return }
+        for change in changes {
+            apply(change, useOldValues: false)
+        }
+        undoStack.append(changes)
+        currentID = changes.first?.newCurrentID
         ensureCurrentVisible()
         updateMarkStatusMessage()
         saveSession()
@@ -856,14 +1024,17 @@ final class AppState: ObservableObject {
     // MARK: Rejected photos to Trash
 
     func trashRejected() {
-        let rejected = photos.filter { status(of: $0) == .rejected }
-        guard !rejected.isEmpty, !isExporting else { return }
+        trashPhotos(photos.filter { status(of: $0) == .rejected }, noun: "rejected photos")
+    }
+
+    func trashPhotos(_ targets: [Photo], noun: String = "photos") {
+        guard !targets.isEmpty, !isExporting else { return }
         isExporting = true
-        statusMessage = "Moving \(rejected.count) rejected photos to Trash…"
+        statusMessage = "Moving \(targets.count) \(noun) to Trash…"
         Task {
             var trashedIDs = Set<String>()
             var failed = 0
-            for photo in rejected {
+            for photo in targets {
                 let sources = [photo.url] + photo.sidecars
                 let ok = await Task.detached(priority: .userInitiated) { () -> Bool in
                     var allOK = true
@@ -886,11 +1057,12 @@ final class AppState: ObservableObject {
             statuses = statuses.filter { !trashedIDs.contains($0.key) }
             ratings = ratings.filter { !trashedIDs.contains($0.key) }
             labels = labels.filter { !trashedIDs.contains($0.key) }
+            groupSelection = groupSelection.filter { !trashedIDs.contains($0) }
             undoStack = []
             redoStack = []
             isExporting = false
             ensureCurrentVisible()
-            var message = "Moved \(trashedIDs.count) rejected photos to Trash"
+            var message = "Moved \(trashedIDs.count) \(noun) to Trash"
             if failed > 0 { message += " · \(failed) failed" }
             statusMessage = message
             saveSession()
@@ -974,6 +1146,7 @@ final class AppState: ObservableObject {
                 statuses = statuses.filter { !movedIDs.contains($0.key) }
                 ratings = ratings.filter { !movedIDs.contains($0.key) }
                 labels = labels.filter { !movedIDs.contains($0.key) }
+                groupSelection = groupSelection.filter { !movedIDs.contains($0) }
                 undoStack = []
                 redoStack = []
                 ensureCurrentVisible()
@@ -1105,6 +1278,88 @@ final class AppState: ObservableObject {
         return text
     }
 
+    // MARK: Context-menu file actions (single photo or group)
+
+    /// Copy the files themselves, so they can be pasted in Finder.
+    func copyFilesToClipboard(_ targets: [Photo]) {
+        guard !targets.isEmpty else { return }
+        var urls: [URL] = []
+        for photo in targets {
+            urls.append(photo.url)
+            urls.append(contentsOf: photo.sidecars)
+        }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.writeObjects(urls as [NSURL])
+        statusMessage = "Copied \(targets.count) photos (\(urls.count) files). Paste in Finder with ⌘V."
+    }
+
+    func revealInFinder(_ targets: [Photo]) {
+        guard !targets.isEmpty else { return }
+        NSWorkspace.shared.activateFileViewerSelecting(targets.map { $0.url })
+    }
+
+    /// Copy/Move the right-clicked photo(s) to a folder he picks or creates.
+    /// Sidecars ride along; files already at the destination are skipped.
+    func copyOrMoveToFolder(_ targets: [Photo], mode: ExportMode) {
+        guard !targets.isEmpty, !isExporting else { return }
+        let panel = NSOpenPanel()
+        panel.title = mode == .copy ? "Copy to Folder" : "Move to Folder"
+        panel.prompt = mode == .copy ? "Copy" : "Move"
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        if let folderURL = folderURL {
+            panel.directoryURL = folderURL
+        }
+        guard panel.runModal() == .OK, let destination = panel.url else { return }
+
+        let items = targets.map { ExportItem(photo: $0, rating: rating(of: $0), label: label(of: $0)) }
+        isExporting = true
+        exportProgress = 0
+        statusMessage = "\(mode == .copy ? "Copying" : "Moving") \(items.count) photos to \(destination.lastPathComponent)…"
+        Task {
+            var movedIDs = Set<String>()
+            var donePhotos = 0
+            var fileCount = 0
+            var skipped = 0
+            var failed = 0
+            for (index, item) in items.enumerated() {
+                let result = await Task.detached(priority: .userInitiated) { () -> (primary: URL?, files: Int, skipped: Int, failed: Int, moved: Bool) in
+                    Self.exportOne(item: item, destination: destination, mode: mode,
+                                   includeSidecars: true, writeXMP: false)
+                }.value
+                if result.primary != nil {
+                    donePhotos += 1
+                    if result.moved { movedIDs.insert(item.photo.id) }
+                }
+                fileCount += result.files
+                skipped += result.skipped
+                failed += result.failed
+                exportProgress = Double(index + 1) / Double(items.count)
+            }
+            if mode == .move && !movedIDs.isEmpty {
+                photos = photos.filter { !movedIDs.contains($0.id) }
+                statuses = statuses.filter { !movedIDs.contains($0.key) }
+                ratings = ratings.filter { !movedIDs.contains($0.key) }
+                labels = labels.filter { !movedIDs.contains($0.key) }
+                groupSelection = groupSelection.filter { !movedIDs.contains($0) }
+                undoStack = []
+                redoStack = []
+                ensureCurrentVisible()
+            }
+            isExporting = false
+            exportProgress = 0
+            lastExportURL = destination
+            var message = "\(mode == .copy ? "Copied" : "Moved") \(donePhotos) photos (\(fileCount) files) to \(destination.lastPathComponent)"
+            if skipped > 0 { message += " · \(skipped) already there, skipped" }
+            if failed > 0 { message += " · \(failed) failed" }
+            statusMessage = message
+            saveSession()
+        }
+    }
+
     func revealExport() {
         guard let lastExportURL = lastExportURL else { return }
         NSWorkspace.shared.activateFileViewerSelecting([lastExportURL])
@@ -1221,7 +1476,8 @@ final class AppState: ObservableObject {
 struct ContentView: View {
     @EnvironmentObject var state: AppState
     @State private var keyMonitor: Any?
-    @State private var showTrashConfirm = false
+    @State private var pendingClear: ClearKind = .marks
+    @State private var showClearConfirm = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -1260,11 +1516,31 @@ struct ContentView: View {
         .sheet(isPresented: $state.showHelpSheet) {
             HelpSheet()
         }
-        .alert("Move rejected photos to Trash?", isPresented: $showTrashConfirm) {
+        .alert(Text(state.pendingTrashIsRejected ? "Move rejected photos to Trash?" : "Move to Trash?"),
+               isPresented: $state.showTrashConfirm) {
             Button("Cancel", role: .cancel) { }
-            Button("Move to Trash", role: .destructive) { state.trashRejected() }
+            Button("Move to Trash", role: .destructive) {
+                if state.pendingTrashIsRejected {
+                    state.trashRejected()
+                } else {
+                    state.trashPhotos(state.pendingTrashPhotos)
+                }
+            }
         } message: {
-            Text("\(state.rejectedCount) rejected photos and their sidecars will be moved to the Trash. You can restore them from there.")
+            Text("\(state.pendingTrashPhotos.count) photos and their sidecars will be moved to the Trash. You can restore them from there.")
+        }
+    }
+
+    private var clearConfirmMessage: String {
+        switch pendingClear {
+        case .marks:
+            return "Selection and rejected marks on \(state.markedCount) photos will be cleared. Stars and labels stay. You can undo with ⌘Z."
+        case .ratings:
+            return "Star ratings on \(state.ratedCount) photos will be cleared. Marks and labels stay. You can undo with ⌘Z."
+        case .labels:
+            return "Colour labels on \(state.labelledCount) photos will be cleared. Marks and stars stay. You can undo with ⌘Z."
+        case .everything:
+            return "All marks, star ratings and colour labels in this folder will be cleared. You can undo with ⌘Z."
         }
     }
 
@@ -1297,7 +1573,7 @@ struct ContentView: View {
 
             Text("RAW Picker")
                 .font(.headline)
-            Text("v0.2.0")
+            Text("v0.2.1")
                 .font(.caption)
                 .foregroundColor(.secondary)
             Button("Open Folder…") { state.openFolderPanel() }
@@ -1380,6 +1656,34 @@ struct ContentView: View {
             if state.isExporting || state.isScanning {
                 ProgressView().controlSize(.small)
             }
+            Menu {
+                Button("Clear Selection Marks (\(state.markedCount))") {
+                    pendingClear = .marks
+                    showClearConfirm = true
+                }
+                .disabled(state.markedCount == 0)
+                Button("Clear Ratings (\(state.ratedCount))") {
+                    pendingClear = .ratings
+                    showClearConfirm = true
+                }
+                .disabled(state.ratedCount == 0)
+                Button("Clear Labels (\(state.labelledCount))") {
+                    pendingClear = .labels
+                    showClearConfirm = true
+                }
+                .disabled(state.labelledCount == 0)
+                Divider()
+                Button("Clear Everything") {
+                    pendingClear = .everything
+                    showClearConfirm = true
+                }
+                .disabled(state.markedCount == 0 && state.ratedCount == 0 && state.labelledCount == 0)
+            } label: {
+                Text("Clear All Marks…")
+            }
+            .help("Clear marks, ratings or labels for the whole folder (undoable)")
+            .disabled(state.folderURL == nil || state.isExporting)
+
             Button("Export (\(state.exportPhotos.count))") { state.showExportSheet = true }
                 .buttonStyle(.borderedProminent)
                 .tint(.green)
@@ -1387,6 +1691,12 @@ struct ContentView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
+        .alert(Text("\(pendingClear.title)?"), isPresented: $showClearConfirm) {
+            Button("Cancel", role: .cancel) { }
+            Button(pendingClear.title, role: .destructive) { state.clearAll(pendingClear) }
+        } message: {
+            Text(clearConfirmMessage)
+        }
     }
 
     // MARK: Sidebar
@@ -1515,13 +1825,18 @@ struct ContentView: View {
                                       rating: state.rating(of: photo),
                                       label: state.label(of: photo),
                                       isCurrent: photo.id == state.currentPhoto?.id,
+                                      isInGroup: state.groupSelection.contains(photo.id),
                                       width: state.filmstripSize)
                             .id(photo.id)
-                            .onTapGesture { state.setCurrent(photo) }
+                            .onTapGesture { state.handlePhotoClick(photo) }
                             .onTapGesture(count: 2) {
-                                state.setCurrent(photo)
-                                state.gridMode = false
+                                let modifiers = NSEvent.modifierFlags
+                                    .intersection(.deviceIndependentFlagsMask)
+                                if !modifiers.contains(.command) && !modifiers.contains(.shift) {
+                                    state.gridMode = false
+                                }
                             }
+                            .contextMenu { PhotoContextMenu(photo: photo) }
                     }
                 }
                 .padding(12)
@@ -1549,9 +1864,11 @@ struct ContentView: View {
                                       rating: state.rating(of: photo),
                                       label: state.label(of: photo),
                                       isCurrent: photo.id == state.currentPhoto?.id,
+                                      isInGroup: state.groupSelection.contains(photo.id),
                                       width: state.filmstripSize)
                             .id(photo.id)
-                            .onTapGesture { state.setCurrent(photo) }
+                            .onTapGesture { state.handlePhotoClick(photo) }
+                            .contextMenu { PhotoContextMenu(photo: photo) }
                     }
                 }
                 .padding(.horizontal, 10)
@@ -1585,13 +1902,23 @@ struct ContentView: View {
                 Button("Reveal in Finder") { state.revealExport() }
                     .font(.caption)
             }
+            if state.groupSelection.count > 1 {
+                Text("\(state.groupSelection.count) photos in group · right-click to act on all · Esc clears")
+                    .font(.caption.bold())
+                    .foregroundColor(.cyan)
+                    .lineLimit(1)
+            }
             if state.rejectedCount > 0 {
-                Button("Trash Rejected (\(state.rejectedCount))") { showTrashConfirm = true }
+                Button("Trash Rejected (\(state.rejectedCount))") {
+                    state.pendingTrashPhotos = state.photos.filter { state.status(of: $0) == .rejected }
+                    state.pendingTrashIsRejected = true
+                    state.showTrashConfirm = true
+                }
                     .font(.caption)
                     .disabled(state.isExporting)
             }
             Spacer()
-            Text("Space Select · X Reject · 1-5 Stars · 6-9 Labels · Z Zoom · C Compare · G Grid · ⌘Z Undo · ? Shortcuts")
+            Text("Space Select · X Reject · 1-5 Stars · 6-9 Labels · Z Zoom · ⌘-click Group · Right-click Menu · ⌘Z Undo · ? Shortcuts")
                 .font(.caption)
                 .foregroundColor(.secondary)
                 .lineLimit(1)
@@ -1658,6 +1985,10 @@ struct ContentView: View {
             state.moveToEnd()
             return nil
         case 53: // Escape
+            if !state.groupSelection.isEmpty {
+                state.clearGroup()
+                return nil
+            }
             if state.zoomScale > 0 {
                 state.zoomReset()
                 return nil
@@ -1800,6 +2131,13 @@ struct PreviewPane: View {
                     dragStartOffset = .zero
                 }
             }
+            .overlay(
+                RoundedRectangle(cornerRadius: 4)
+                    .stroke(Color.cyan, lineWidth: state.groupSelection.contains(photo.id) ? 3 : 0)
+                    .padding(2)
+                    .allowsHitTesting(false)
+            )
+            .contextMenu { PhotoContextMenu(photo: photo) }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .task(id: photo.id) { await loadPreview() }
@@ -1991,6 +2329,7 @@ struct ThumbnailView: View {
     let rating: Int
     let label: ColourLabel
     let isCurrent: Bool
+    var isInGroup: Bool = false
     let width: Double
     @State private var image: NSImage?
 
@@ -2045,12 +2384,12 @@ struct ThumbnailView: View {
             }
             .overlay(
                 RoundedRectangle(cornerRadius: 6)
-                    .stroke(borderColor, lineWidth: isCurrent ? 3 : 2)
+                    .stroke(borderColor, lineWidth: isCurrent || isInGroup ? 3 : 2)
             )
 
             Text(photo.name)
                 .font(.system(size: 10))
-                .foregroundColor(isCurrent ? .primary : .secondary)
+                .foregroundColor(isInGroup ? .cyan : (isCurrent ? .primary : .secondary))
                 .lineLimit(1)
                 .frame(width: width)
         }
@@ -2063,6 +2402,7 @@ struct ThumbnailView: View {
     }
 
     private var borderColor: Color {
+        if isInGroup { return .cyan }
         if isCurrent { return .white }
         if status == .selected { return .green }
         if status == .rejected { return .red }
@@ -2077,6 +2417,68 @@ struct ThumbnailView: View {
             .background(background)
             .clipShape(Circle())
             .padding(4)
+    }
+}
+
+// MARK: - Right-click menu (single photo or Cmd/Shift-click group)
+
+struct PhotoContextMenu: View {
+    @EnvironmentObject var state: AppState
+    let photo: Photo
+
+    private var targets: [Photo] { state.contextTargets(for: photo) }
+
+    var body: some View {
+        if targets.count > 1 {
+            Text("\(targets.count) photos in group")
+            Divider()
+        }
+        Button("Mark Selected") {
+            state.batchUpdate(state.prepareContextAction(for: photo), mark: .selected)
+        }
+        Button("Mark Rejected") {
+            state.batchUpdate(state.prepareContextAction(for: photo), mark: .rejected)
+        }
+        Button("Clear Mark") {
+            state.batchUpdate(state.prepareContextAction(for: photo), mark: PhotoStatus.none)
+        }
+        Menu("Set Rating") {
+            ForEach(0...5, id: \.self) { value in
+                Button(value == 0 ? "No Stars" : String(repeating: "★", count: value)) {
+                    state.batchUpdate(state.prepareContextAction(for: photo), rating: value)
+                }
+            }
+        }
+        Menu("Set Label") {
+            ForEach(ColourLabel.allCases, id: \.self) { label in
+                Button(label.displayName) {
+                    state.batchUpdate(state.prepareContextAction(for: photo), label: label)
+                }
+            }
+        }
+        Divider()
+        Button("Copy") {
+            state.copyFilesToClipboard(state.prepareContextAction(for: photo))
+        }
+        Button("Copy to Folder…") {
+            state.copyOrMoveToFolder(state.prepareContextAction(for: photo), mode: .copy)
+        }
+        Button("Move to Folder…") {
+            state.copyOrMoveToFolder(state.prepareContextAction(for: photo), mode: .move)
+        }
+        Button("Send to Lightroom") {
+            let targets = state.prepareContextAction(for: photo)
+            state.sendToLightroom(urls: targets.map { $0.url })
+        }
+        Button("Reveal in Finder") {
+            state.revealInFinder(state.prepareContextAction(for: photo))
+        }
+        Divider()
+        Button("Move to Trash…", role: .destructive) {
+            state.pendingTrashPhotos = state.prepareContextAction(for: photo)
+            state.pendingTrashIsRejected = false
+            state.showTrashConfirm = true
+        }
     }
 }
 
@@ -2198,7 +2600,10 @@ struct HelpSheet: View {
         ("0", "Clear star rating"),
         ("6 / 7 / 8 / 9", "Red / yellow / green / blue label"),
         ("Z / Shift+Z", "Zoom in / out (Fit, 25%, 50%, 100%)"),
-        ("Esc", "Zoom back to Fit / leave compare or grid"),
+        ("Esc", "Clear group / zoom back to Fit / leave compare or grid"),
+        ("⌘-click", "Add / remove photo from group (filmstrip or grid)"),
+        ("Shift-click", "Select a range as a group"),
+        ("Right-click", "Menu: mark, rate, label, copy, move, trash, Lightroom"),
         ("Pinch / drag", "Continuous zoom / pan while zoomed"),
         ("Double-click", "Cycle zoom"),
         ("C", "Compare with next photo"),
