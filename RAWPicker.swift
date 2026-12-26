@@ -1,5 +1,5 @@
-// RAW Picker v0.2.1
-// Lightweight RAW photo culling for macOS.
+// Raw Picker - Rock Studio v0.2.2
+// Lightweight RAW photo culling for macOS, by Rock Studio.
 // Browse fast with embedded previews, select with Space, rate with 1-5,
 // label with 6-9, then copy/move the picks or send them to Lightroom.
 
@@ -1571,9 +1571,15 @@ struct ContentView: View {
             }
             .help("Show/hide folders (⌘B)")
 
-            Text("RAW Picker")
-                .font(.headline)
-            Text("v0.2.1")
+            VStack(alignment: .leading, spacing: 0) {
+                Text("Raw Picker")
+                    .font(.headline)
+                Text("ROCK STUDIO")
+                    .font(.system(size: 8, weight: .semibold))
+                    .tracking(1.6)
+                    .foregroundColor(.secondary)
+            }
+            Text("v0.2.2")
                 .font(.caption)
                 .foregroundColor(.secondary)
             Button("Open Folder…") { state.openFolderPanel() }
@@ -2622,8 +2628,13 @@ struct HelpSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Keyboard Shortcuts")
-                .font(.title3.bold())
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Raw Picker - Rock Studio")
+                    .font(.title3.bold())
+                Text("Keyboard Shortcuts")
+                    .font(.subheadline)
+                    .foregroundColor(.secondary)
+            }
             ScrollView {
                 VStack(alignment: .leading, spacing: 7) {
                     ForEach(shortcuts.indices, id: \.self) { index in
@@ -2656,12 +2667,15 @@ struct RAWPickerApp: App {
     @StateObject private var state = AppState()
 
     var body: some Scene {
-        WindowGroup("RAW Picker") {
+        WindowGroup("Raw Picker - Rock Studio") {
             ContentView()
                 .environmentObject(state)
         }
         .windowResizability(.contentMinSize)
         .commands {
+            CommandGroup(replacing: .appInfo) {
+                Button("About Raw Picker - Rock Studio") { showAboutPanel() }
+            }
             CommandGroup(replacing: .newItem) {
                 Button("Open Folder…") { state.openFolderPanel() }
                     .keyboardShortcut("o", modifiers: .command)
@@ -2679,5 +2693,21 @@ struct RAWPickerApp: App {
                     .disabled(!state.canRedo)
             }
         }
+    }
+
+    private func showAboutPanel() {
+        let credits = NSAttributedString(
+            string: "by Rock Studio",
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 11),
+                .foregroundColor: NSColor.secondaryLabelColor
+            ]
+        )
+        NSApp.orderFrontStandardAboutPanel(options: [
+            .applicationName: "Raw Picker - Rock Studio",
+            .applicationVersion: "0.2.2",
+            .credits: credits,
+            .copyright: "© 2026 Rock Studio"
+        ])
     }
 }

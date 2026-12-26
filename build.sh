@@ -1,10 +1,10 @@
 #!/bin/bash
-# Builds "RAW Picker.app" (Apple Silicon, macOS 13+) and zips it.
+# Builds "Raw Picker - Rock Studio.app" (Apple Silicon, macOS 13+) and zips it.
 # Runs on a Mac (locally or a GitHub Actions macOS runner). No Xcode project needed.
 set -euo pipefail
 cd "$(dirname "$0")"
 
-APP="build/RAW Picker.app"
+APP="build/Raw Picker - Rock Studio.app"
 rm -rf build
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 

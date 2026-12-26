@@ -3,17 +3,17 @@
 <plist version="1.0">
 <dict>
 	<key>CFBundleName</key>
-	<string>RAW Picker</string>
+	<string>Raw Picker - Rock Studio</string>
 	<key>CFBundleDisplayName</key>
-	<string>RAW Picker</string>
+	<string>Raw Picker - Rock Studio</string>
 	<key>CFBundleExecutable</key>
 	<string>RAWPicker</string>
 	<key>CFBundleIdentifier</key>
 	<string>com.rockgfx.rawpicker</string>
 	<key>CFBundleVersion</key>
-	<string>0.1.0</string>
+	<string>0.2.2</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.1.0</string>
+	<string>0.2.2</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleIconFile</key>
